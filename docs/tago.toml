@@ -1,0 +1,10 @@
+title       = "bcs"
+baseURL     = "https://brilliantcs-cli.tamnd.com/"
+description = "Browse Brilliant.org computer science courses and wiki"
+contentDir  = "content"
+outputDir   = "public"
+theme       = "tago-doks"
+syntaxHighlight = "true"
+
+[params]
+github = "https://github.com/tamnd/brilliantcs-cli"
