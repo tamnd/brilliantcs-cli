@@ -1,173 +1,276 @@
+// Package brilliantcs provides the kit Domain for brilliantcs-cli (binary: bcs).
 package brilliantcs
 
 import (
 	"context"
-	"net/url"
+	"errors"
 	"strings"
+	"time"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
 )
 
-// domain.go exposes brilliantcs as a kit Domain: a driver that a multi-domain
-// host (ant) enables with a single blank import,
-//
-//	import _ "github.com/tamnd/brilliantcs-cli/brilliantcs"
-//
-// exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// brilliantcs:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone bcs binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
 func init() { kit.Register(Domain{}) }
 
-// Domain is the brilliantcs driver. It carries no state; the per-run client is
-// built by the factory Register hands kit.
+// Domain is the brilliant.org CS driver.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, hostnames, and binary identity.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
-		Scheme: "brilliantcs",
-		Hosts:  []string{Host},
+		Scheme:  "brilliantcs",
+		Aliases: []string{"bcs"},
+		Hosts:   []string{Host},
 		Identity: kit.Identity{
 			Binary: "bcs",
 			Short:  "Browse Brilliant.org computer science courses and wiki",
-			Long: `Browse Brilliant.org computer science courses and wiki
+			Long: `bcs browses Brilliant.org CS courses and wiki articles.
 
-bcs reads public brilliantcs data over plain HTTPS, shapes it into
-clean records, and prints output that pipes into the rest of your tools. No API
-key, nothing to run alongside it.`,
+It fetches publicly visible course metadata and CS wiki articles from
+brilliant.org over HTTPS. No API key required; interactive lessons
+require a Brilliant subscription.
+
+Quick start:
+  bcs courses                         list CS courses
+  bcs courses --category algorithms   filter by category
+  bcs course computer-science-fundamentals  course detail
+  bcs wiki                            list CS wiki articles
+  bcs article binary-search           article detail
+  bcs search algorithms               search across CS content`,
 			Site: Host,
 			Repo: "https://github.com/tamnd/brilliantcs-cli",
 		},
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs operations onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `bcs page` and
-	// `ant get brilliantcs://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "courses",
+		Group:   "courses",
+		Summary: "List CS courses on brilliant.org",
+		Args:    []kit.Arg{{Name: "category", Help: "filter by category keyword", Optional: true}},
+	}, listCourses)
 
-	// List op: members of a page, the home of `bcs links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// brilliantcs://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	kit.Handle(app, kit.OpMeta{
+		Name:    "course",
+		Group:   "courses",
+		Summary: "Show details for one CS course",
+		Single:  true,
+		Args:    []kit.Arg{{Name: "slug", Help: "course slug, e.g. computer-science-fundamentals"}},
+	}, getCourse)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "wiki",
+		Group:   "articles",
+		Summary: "List CS wiki articles",
+		Args:    []kit.Arg{{Name: "topic", Help: "CS topic: computer-science|logic|algorithms|combinatorics", Optional: true}},
+	}, listWiki)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "article",
+		Group:   "articles",
+		Summary: "Fetch a CS wiki article by slug",
+		Single:  true,
+		Args:    []kit.Arg{{Name: "slug", Help: "wiki article slug, e.g. binary-search"}},
+	}, getArticle)
+
+	kit.Handle(app, kit.OpMeta{
+		Name:    "search",
+		Group:   "discover",
+		Summary: "Search CS courses and wiki articles",
+		Args:    []kit.Arg{{Name: "query", Help: "search query"}},
+	}, searchContent)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
-	c := NewClient()
-	if cfg.UserAgent != "" {
-		c.UserAgent = cfg.UserAgent
-	}
+	delay := DefaultDelay
 	if cfg.Rate > 0 {
-		c.Rate = cfg.Rate
+		delay = cfg.Rate
+	}
+	timeout := 30 * time.Second
+	if cfg.Timeout > 0 {
+		timeout = cfg.Timeout
+	}
+	c := NewClient(delay, timeout)
+	if cfg.UserAgent != "" {
+		c.userAgent = cfg.UserAgent
 	}
 	if cfg.Retries > 0 {
-		c.Retries = cfg.Retries
-	}
-	if cfg.Timeout > 0 {
-		c.HTTP.Timeout = cfg.Timeout
+		c.retries = cfg.Retries
 	}
 	return c, nil
 }
 
-// --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
+// --- input types ---
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type coursesIn struct {
+	Category string  `kit:"arg" help:"filter by category keyword (algorithms, logic, programming, ...)"`
+	Limit    int     `kit:"flag,inherit" help:"max courses to return"`
+	Client   *Client `kit:"inject"`
+}
+
+type courseIn struct {
+	Slug   string  `kit:"arg" help:"course slug, e.g. computer-science-fundamentals"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type wikiIn struct {
+	Topic  string  `kit:"arg" help:"CS topic: computer-science|logic|algorithms|combinatorics"`
+	Limit  int     `kit:"flag,inherit" help:"max articles to return"`
+	Client *Client `kit:"inject"`
+}
+
+type articleIn struct {
+	Slug   string  `kit:"arg" help:"wiki article slug, e.g. binary-search"`
+	Client *Client `kit:"inject"`
+}
+
+type searchIn struct {
+	Query  string  `kit:"arg" help:"search query terms"`
+	Limit  int     `kit:"flag,inherit" help:"max results to return"`
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listCourses(ctx context.Context, in coursesIn, emit func(*Course) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	courses, err := in.Client.FetchCourses(ctx)
 	if err != nil {
 		return mapErr(err)
 	}
-	return emit(p)
+	count := 0
+	for i := range courses {
+		if count >= limit {
+			break
+		}
+		c := &courses[i]
+		if in.Category != "" {
+			kw := strings.ToLower(in.Category)
+			if !strings.Contains(strings.ToLower(c.Category), kw) &&
+				!strings.Contains(strings.ToLower(c.Title), kw) &&
+				!strings.Contains(strings.ToLower(c.Slug), kw) {
+				continue
+			}
+		}
+		if err := emit(c); err != nil {
+			return err
+		}
+		count++
+	}
+	return nil
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func getCourse(ctx context.Context, in courseIn, emit func(*Course) error) error {
+	if in.Slug == "" {
+		return errs.Usage("slug is required")
+	}
+	c, err := in.Client.FetchCourse(ctx, in.Slug)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
-			return err
+	return emit(c)
+}
+
+func listWiki(ctx context.Context, in wikiIn, emit func(*Article) error) error {
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	topics := CSTopics
+	if in.Topic != "" {
+		topics = []string{in.Topic}
+	}
+	seen := map[string]bool{}
+	count := 0
+	for _, topic := range topics {
+		if count >= limit {
+			break
+		}
+		links, err := in.Client.FetchWikiLinks(ctx, WikiBase+topic+"/")
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			return mapErr(err)
+		}
+		for _, href := range links {
+			if count >= limit {
+				break
+			}
+			slug := wikiSlugFromHref(href)
+			if slug == "" || seen[slug] {
+				continue
+			}
+			seen[slug] = true
+			a := &Article{
+				Slug:  slug,
+				Title: titleCaseSlug(slug),
+				Topic: topic,
+				URL:   WikiBase + slug + "/",
+			}
+			if err := emit(a); err != nil {
+				return err
+			}
+			count++
 		}
 	}
 	return nil
 }
 
-// --- Resolver: the URI-native string functions, pure and network-free ---
-
-// Classify turns any accepted input — a bare path or a full brilliantcs.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
-func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized brilliantcs reference: %q", input)
+func getArticle(ctx context.Context, in articleIn, emit func(*Article) error) error {
+	if in.Slug == "" {
+		return errs.Usage("slug is required")
 	}
-	return "page", id, nil
+	a, err := in.Client.FetchArticle(ctx, in.Slug)
+	if err != nil {
+		return mapErr(err)
+	}
+	return emit(a)
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
-func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
-		return "", errs.Usage("brilliantcs has no resource type %q", uriType)
+func searchContent(ctx context.Context, in searchIn, emit func(*SearchResult) error) error {
+	if in.Query == "" {
+		return errs.Usage("query is required")
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
+	limit := in.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	results, err := in.Client.Search(ctx, in.Query)
+	if err != nil {
+		return mapErr(err)
+	}
+	count := 0
+	for i := range results {
+		if count >= limit {
+			break
+		}
+		if err := emit(&results[i]); err != nil {
+			return err
+		}
+		count++
+	}
+	return nil
 }
 
-// --- helpers ---
-
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
-	}
-	return strings.Trim(input, "/")
-}
-
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// mapErr converts library errors to kit error kinds with the right exit codes.
 func mapErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return errs.NotFound("%s", err.Error())
+	}
+	if errors.Is(err, ErrSubscriptionRequired) {
+		return errs.NeedAuth("%s", err.Error())
+	}
 	return err
 }
